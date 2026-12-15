@@ -39,62 +39,249 @@ st.markdown(
 )
 
 # =========================
-# UPLOAD DATA FILES
+# LOAD DATA & CLEANING
 # =========================
 st.title("📊 Gloss SPC Dashboard (LAB vs LINE)")
 
-st.info(
-    "📁 Upload the two source files below. The app reads the files directly in the browser session; "
-    "no local computer path is required."
+st.markdown("### 📂 Upload Source Data")
+st.caption(
+    "Upload the two required source files and the optional Gloss Control Limit file. "
+    "Supported formats: Excel (.xlsx/.xls) and CSV (.csv)."
 )
 
-upload_col1, upload_col2 = st.columns(2)
+upload_col1, upload_col2, upload_col3 = st.columns(3)
+
 with upload_col1:
-    prod_file = st.file_uploader(
-        "1. Production Data",
-        type=["xlsx", "csv"],
-        key="prod_file_upload",
-        help="Upload Production Data Merge App / Production_Data_Merge_Result file."
+    prod_upload = st.file_uploader(
+        "1️⃣ Production Data Merge Result",
+        type=["xlsx", "xls", "csv"],
+        key="prod_upload",
+        help="Expected source: Production_Data_Merge_Result.xlsx"
     )
 
 with upload_col2:
-    lab_file = st.file_uploader(
-        "2. 塗料檢驗報告",
-        type=["xlsx", "csv"],
-        key="lab_file_upload",
-        help="Upload the paint inspection report used for batch inspection dates."
+    lab_upload = st.file_uploader(
+        "2️⃣ 塗料檢驗報告",
+        type=["xlsx", "xls", "csv"],
+        key="lab_upload",
+        help="Expected source: 塗料檢驗報告.xlsx"
     )
+
+with upload_col3:
+    control_upload = st.file_uploader("3️⃣ Gloss Control Limit (optional)", type=["xlsx", "xls", "csv"], key="gloss_control_upload")
+    st.download_button("Download control limit template (CSV)", b"Color_code,Control Date,Gloss Lab LCL,Gloss Lab UCL,Gloss Line LCL,Gloss Line UCL\n", "Gloss_Control_Limit_Template.csv", "text/csv")
 
 @st.cache_data(show_spinner=False)
-def load_uploaded_dataset(uploaded_file):
-    if uploaded_file is None:
-        return pd.DataFrame()
+def read_uploaded_dataset(file_name, file_bytes):
+    """Read an uploaded Excel/CSV file from memory."""
+    suffix = file_name.lower().rsplit(".", 1)[-1]
+    buffer = io.BytesIO(file_bytes)
 
-    file_name = uploaded_file.name.lower()
-    uploaded_file.seek(0)
-
-    if file_name.endswith(".csv"):
-        # Try UTF-8 first; fall back to common Traditional-Chinese encoding.
+    if suffix in ["xlsx", "xls"]:
+        return pd.read_excel(buffer)
+    elif suffix == "csv":
         try:
-            return pd.read_csv(uploaded_file, low_memory=False)
+            return pd.read_csv(buffer, encoding="utf-8-sig")
         except UnicodeDecodeError:
-            uploaded_file.seek(0)
-            return pd.read_csv(uploaded_file, encoding="cp950", low_memory=False)
+            buffer.seek(0)
+            return pd.read_csv(buffer, encoding="big5")
+    else:
+        raise ValueError(f"Unsupported file format: {suffix}")
 
-    return pd.read_excel(uploaded_file, engine="openpyxl")
+if prod_upload is None or lab_upload is None:
+    st.info("⬆️ Please upload both source files to start the analysis.")
+    st.stop()
 
 try:
-    df_raw = load_uploaded_dataset(prod_file)
-    df_lab_raw = load_uploaded_dataset(lab_file)
-except Exception as upload_error:
-    st.error(f"Unable to read uploaded file: {upload_error}")
-    df_raw = pd.DataFrame()
-    df_lab_raw = pd.DataFrame()
+    df_raw = read_uploaded_dataset(prod_upload.name, prod_upload.getvalue())
+    df_lab_raw = read_uploaded_dataset(lab_upload.name, lab_upload.getvalue())
+except Exception as e:
+    st.error(f"❌ Unable to read the uploaded file(s): {e}")
+    st.stop()
 
-if prod_file is not None and lab_file is not None:
-    st.success(
-        f"✅ Files loaded: {prod_file.name} | {lab_file.name}"
-    )
+if df_raw.empty:
+    st.error("❌ Production Data file is empty. Please check the uploaded file.")
+    st.stop()
+
+if df_lab_raw.empty:
+    st.warning("⚠️ 塗料檢驗報告 is empty. Batch input dates may use production-date fallback logic.")
+
+st.success(
+    f"✅ Files loaded successfully | "
+    f"Production Data: {len(df_raw):,} rows | "
+    f"塗料檢驗報告: {len(df_lab_raw):,} rows"
+)
+
+CONTROL_COLUMNS = ["Color_code", "Control_Date", "LAB_LCL", "LAB_UCL", "LINE_LCL", "LINE_UCL"]
+def normalize_gloss_control_headers(frame):
+    aliases = {
+        "colorcode": "Color_code",
+        "controldate": "Control_Date",
+        "lablcl": "LAB_LCL", "glosslablcl": "LAB_LCL",
+        "labucl": "LAB_UCL", "glosslabucl": "LAB_UCL",
+        "linelcl": "LINE_LCL", "glosslinelcl": "LINE_LCL",
+        "lineucl": "LINE_UCL", "glosslineucl": "LINE_UCL",
+    }
+    result = frame.copy()
+    result.columns = [aliases.get(''.join(c for c in str(col).casefold() if c.isalnum()), str(col).strip()) for col in result.columns]
+    return result
+
+
+control_registry = pd.DataFrame(columns=CONTROL_COLUMNS)
+if control_upload is not None:
+    try:
+        registry = read_uploaded_dataset(control_upload.name, control_upload.getvalue()).copy()
+        registry = normalize_gloss_control_headers(registry)
+        missing = set(CONTROL_COLUMNS) - set(registry.columns)
+        if missing or registry.columns.duplicated().any():
+            raise ValueError(f"Missing or duplicate headers: {sorted(missing)}")
+        registry = registry[CONTROL_COLUMNS].dropna(how="all").copy()
+        registry["Color_code"] = registry["Color_code"].astype("string").str.strip().str.upper()
+        registry["Control_Date"] = pd.to_datetime(registry["Control_Date"], errors="coerce").dt.normalize()
+        for c in CONTROL_COLUMNS[2:]:
+            registry[c] = pd.to_numeric(registry[c], errors="coerce")
+        invalid = (registry["Color_code"].isna() | registry["Color_code"].isin(["", "NAN", "NONE", "NULL"]) | registry["Control_Date"].isna() | ~np.isfinite(registry[CONTROL_COLUMNS[2:]]).all(axis=1) | (registry.LAB_LCL >= registry.LAB_UCL) | (registry.LINE_LCL >= registry.LINE_UCL) | registry["Color_code"].duplicated(keep=False))
+        if invalid.any():
+            st.error("Control registry contains invalid or duplicate rows. Correct the file; automatic KPI is disabled.")
+            st.dataframe(registry.loc[invalid], hide_index=True)
+        else:
+            control_registry = registry
+            st.success(f"Gloss registry: {len(control_registry)} controlled paint codes")
+    except Exception as e:
+        st.error(f"Cannot read Gloss Control Limit: {e}. Manual mode remains available.")
+
+
+def registry_kpi(frame, lab_dates, registry, source, target, batch_col, paint_col, date_col, lab_col):
+    rows, audits = [], []
+    for entry in registry.itertuples(index=False):
+        part = frame[frame[paint_col].astype(str).str.strip().str.upper() == entry.Color_code].copy()
+        part['Batch_Date'] = part[batch_col].map(lab_dates)
+        part['Batch_Date'] = pd.to_datetime(part['Batch_Date']).fillna(part.groupby(batch_col)[date_col].transform('min'))
+        batches = part.groupby(batch_col, as_index=False).agg(Batch_Date=('Batch_Date','min'), First_Production_Date=(date_col,'min')).sort_values(['Batch_Date','First_Production_Date',batch_col])
+        pairs = part[np.isfinite(part[lab_col]) & np.isfinite(part['LINE_Gloss'])]
+        values = pairs.groupby(batch_col, as_index=False).agg(LAB=(lab_col,'mean'),LINE=('LINE_Gloss','mean'))
+        audit = batches.merge(values,on=batch_col,how='left')
+        audit['Period'] = np.where(audit.Batch_Date < entry.Control_Date,'Before','After')
+        lcl,ucl = getattr(entry,source+'_LCL'),getattr(entry,source+'_UCL')
+        valid = audit[['LAB','LINE']].notna().all(axis=1)
+        after = audit.Period.eq('After')
+        ooc = after & valid & ((audit[source] < lcl) | (audit[source] > ucl))
+        audit['Result'] = np.select([~after,~valid,ooc],['Not evaluated','Missing pair','OOC'],default='In control')
+        audit['Color_code']=entry.Color_code; audit['LCL']=lcl; audit['UCL']=ucl
+        row={'Color_code':entry.Color_code,'Control_Date':entry.Control_Date.date(),'LCL':lcl,'UCL':ucl}
+        row['Before N']=int(audit.Period.eq('Before').sum())
+        n=int((after & valid).sum()); k=int(ooc.sum())
+        row.update({'After N':n,'After OOC':k,'After OOC (%)':100*k/n if n else np.nan})
+        row['KPI']='No Data' if not row['After N'] else ('Achieved' if row['After OOC (%)']<=target else 'Not Achieved')
+        rows.append(row); audits.append(audit)
+    return pd.DataFrame(rows), pd.concat(audits,ignore_index=True) if audits else pd.DataFrame()
+
+
+def show_registry_kpi(frame, lab_raw, registry, batch_col, paint_col, date_col, lab_col, manual_before=None):
+    if batch_col != 'TOPPAINT_BATCH_NO':
+        st.warning('Actual paint batch numbers required for automatic KPI.'); return
+    dates = {}
+    if {'製造批號','檢驗日期'}.issubset(lab_raw.columns):
+        d=lab_raw[['製造批號','檢驗日期']].dropna().copy()
+        d['製造批號']=d['製造批號'].astype(str).str.strip()
+        d['檢驗日期']=pd.to_datetime(d['檢驗日期'],errors='coerce')
+        dates=d.groupby('製造批號')['檢驗日期'].min().to_dict()
+    target=st.number_input('OOC target (%) — LAB & LINE',0.,100.,5.,0.5,key='registry_target')
+    st.metric('Registered / selected codes', len(registry))
+    logic=('KPI uses only batches dated on or after the registered Control Date. '
+           'Earlier batches are historical and NOT evaluated. Batch date = earliest inspection date '
+           '(fallback: first production date). One valid paired LAB/LINE batch mean per paint batch. '
+           'Value = LCL or UCL is IN CONTROL; OOC only when Value < LCL or Value > UCL. No 3-Sigma. '
+           'All valid post-control batches are included, even without historical data.')
+    st.caption(logic)
+    report=docx.Document(); report.add_heading('光澤管制成效 KPI — LAB & LINE',0)
+    report.add_paragraph(f'OOC target ≤ {target:.2f}%'); report.add_paragraph(logic)
+    def add_table(frame):
+        table=report.add_table(rows=1,cols=len(frame.columns)); table.style='Table Grid'
+        for cell,col in zip(table.rows[0].cells,frame.columns): cell.text=str(col)
+        for row in frame.itertuples(index=False,name=None):
+            for cell,v in zip(table.add_row().cells,row):
+                cell.text='—' if pd.isna(v) else f'{v:.2f}' if isinstance(v,(float,np.floating)) else str(v)
+    summaries={}; audits={}; traces=[]
+    for panel,source in zip(st.columns(2),['LAB','LINE']):
+        summary,audit=registry_kpi(frame,dates,registry,source,target,batch_col,paint_col,date_col,lab_col)
+        summaries[source]=summary; audits[source]=audit
+        evaluated=int(summary['After N'].gt(0).sum()); achieved=int(summary.KPI.eq('Achieved').sum())
+        achievement=100*achieved/evaluated if evaluated else np.nan
+        with panel:
+            st.subheader(f'{source} KPI'); c1,c2,c3=st.columns(3)
+            c1.metric('Achieved',achieved); c2.metric('Not achieved',evaluated-achieved); c3.metric('No data',len(summary)-evaluated)
+            st.metric('Achievement among evaluated codes',f'{achievement:.2f}%' if evaluated else 'N/A')
+        report.add_heading(f'{source} KPI',level=1)
+        report.add_paragraph(f'Achieved {achieved}/{evaluated} evaluated codes | Not achieved {evaluated-achieved} | No data {len(summary)-evaluated}')
+        cols=['Color_code','Control_Date','Before N','After N','After OOC','After OOC (%)','KPI']
+        add_table(summary[cols].rename(columns={'Color_code':'Paint code','Control_Date':'Control date','Before N':'Historical batches','After N':'Valid batches after','After OOC':'OOC batches after','After OOC (%)':'OOC after (%)'}))
+        a=audit.loc[audit.Result.eq('OOC')].copy(); a['Source']=source; a['Gloss (GU)']=a[source]
+        a['Breach']=np.where(a[source]<a.LCL,'Below LCL','Above UCL')
+        a['Outside limit (GU)']=np.where(a[source]<a.LCL,a.LCL-a[source],a[source]-a.UCL)
+        a['Control date']=a.Color_code.map(summary.set_index('Color_code').Control_Date)
+        traces.append(a[['Color_code',batch_col,'Batch_Date','First_Production_Date','Control date','Source','Gloss (GU)','LCL','UCL','Breach','Outside limit (GU)']])
+    st.markdown('#### Post-control OOC rate by paint code — LAB & LINE')
+    from matplotlib.ticker import PercentFormatter, MaxNLocator
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+    # Use each registered code, not the pooled OOC rate, as a chart category.
+    # Split large registries into readable panels (also used in the Word report).
+    codes = summaries['LAB']['Color_code'].tolist()
+    indexed = {source: summaries[source].set_index('Color_code') for source in ['LAB','LINE']}
+    colors = {'LAB':'#0070c0','LINE':'#e69f00'}
+    report.add_heading('Post-control OOC rate by paint code',level=1)
+    for offset in range(0,len(codes),6):
+        page_codes=codes[offset:offset+6]
+        peak=max([target]+[float(indexed[source].loc[code,'After OOC (%)']) for source in colors for code in page_codes if pd.notna(indexed[source].loc[code,'After OOC (%)'])])
+        top=max(12,peak*1.28+3)
+        fig,ax=plt.subplots(figsize=(max(7.5,len(page_codes)*1.8),4.4))
+        ax.set_ylim(0,top); ax.set_xlim(-.55,len(page_codes)-.45)
+        ax.axhline(target,color='#b91c1c',linestyle=(0,(5,4)),linewidth=1.5,zorder=2)
+        for i,code in enumerate(page_codes):
+            for source,dx in [('LAB',-.19),('LINE',.19)]:
+                r=indexed[source].loc[code]; v=r['After OOC (%)']; x=i+dx
+                n=int(r['After N']); k=int(r['After OOC'])
+                if not n or pd.isna(v):
+                    y=top*.32
+                    if abs(y-target)<top*.09: y=target+top*.10
+                    ax.text(x,y,'No\nData',ha='center',va='bottom',color='#777777',fontsize=9)
+                    continue
+                ax.bar(x,v,width=.32,color=colors[source],zorder=3)
+                if v==0: ax.plot(x,0,marker='o',markersize=4,color=colors[source],clip_on=False,zorder=4)
+                y=v+top*.025
+                if y<=target+top*.025 and y+top*.12>=target: y=target+top*.045
+                ax.text(x,y,f'{v:.2f}%\n({k}/{n})',ha='center',va='bottom',fontsize=9,fontweight='bold',color=colors[source],linespacing=1.05,zorder=5)
+        ax.set_xticks(range(len(page_codes))); ax.set_xticklabels(page_codes,fontsize=10)
+        ax.set_ylabel('OOC rate (%)'); ax.set_xlabel('Paint code')
+        ax.yaxis.set_major_locator(MaxNLocator(nbins=6)); ax.yaxis.set_major_formatter(PercentFormatter(100,decimals=0))
+        ax.grid(axis='y',alpha=.22); ax.set_axisbelow(True)
+        ax.spines[['top','right']].set_visible(False)
+        handles=[Patch(facecolor=colors[source],label=source) for source in colors]+[Line2D([0],[0],color='#b91c1c',linestyle=(0,(5,4)),label=f'KPI target: {target:.2f}%')]
+        ax.legend(handles=handles,loc='lower center',bbox_to_anchor=(.5,1.01),ncol=3,frameon=False)
+        fig.tight_layout(); st.pyplot(fig)
+        img=io.BytesIO(); fig.savefig(img,format='png',dpi=300,bbox_inches='tight'); img.seek(0); report.add_picture(img,width=Inches(6)); plt.close(fig)
+    wide=summaries['LAB'][['Color_code','Control_Date','Before N','After N']].copy()
+    for source in ['LAB','LINE']:
+        cols=['After OOC','After OOC (%)','KPI']
+        wide=wide.merge(summaries[source][['Color_code']+cols].rename(columns={c:f'{source} {c}' for c in cols}),on='Color_code',validate='one_to_one')
+    st.markdown('#### KPI by paint code — LAB & LINE')
+    st.dataframe(wide.rename(columns={'Color_code':'Paint code','Control_Date':'Control date','Before N':'Historical batches (not evaluated)','After N':'Valid batches after'}).style.format(precision=2,na_rep='—'),hide_index=True,use_container_width=True)
+    trace=pd.concat(traces,ignore_index=True).rename(columns={'Color_code':'Paint code',batch_col:'Batch number','Batch_Date':'Batch date','First_Production_Date':'First production date'})
+    st.markdown('#### Post-control OOC batch traceability'); report.add_heading('Post-control OOC batch traceability',level=1)
+    if trace.empty:
+        msg='No OOC batches among evaluated post-control data.' if any(s['After N'].gt(0).any() for s in summaries.values()) else 'No valid post-control data to evaluate.'
+        st.info(msg); report.add_paragraph(msg)
+    else:
+        st.dataframe(trace.style.format({c:lambda x:format(x,'.17g') for c in ['Gloss (GU)','LCL','UCL','Outside limit (GU)']},na_rep='—'),hide_index=True,use_container_width=True)
+        for _,r in trace.iterrows():
+            report.add_paragraph(f"{r['Paint code']} | Batch {r['Batch number']} | Batch date {r['Batch date']} | Control date {r['Control date']} | {r['Source']} | Gloss {r['Gloss (GU)']:.17g} GU | Limits {r['LCL']:.17g}–{r['UCL']:.17g} | {r['Breach']} | Outside {r['Outside limit (GU)']:.17g} GU")
+    audit=audits['LAB'].rename(columns={'LCL':'LAB LCL','UCL':'LAB UCL','Result':'LAB Result'}).merge(audits['LINE'][['Color_code',batch_col,'LCL','UCL','Result']].rename(columns={'LCL':'LINE LCL','UCL':'LINE UCL','Result':'LINE Result'}),on=['Color_code',batch_col],validate='one_to_one')
+    audit.loc[audit.Period.eq('Before'),['LAB LCL','LAB UCL','LINE LCL','LINE UCL']]=np.nan
+    with st.expander('Batch audit — LAB & LINE'):
+        st.dataframe(audit.style.format(precision=2,na_rep='—'),hide_index=True,use_container_width=True)
+    st.caption('Small samples (<10 batches) require cautious interpretation. OOC is not a customer defect rate. Historical batches are not evaluated.')
+    buf=io.BytesIO(); report.save(buf); st.download_button('Download Word report — LAB & LINE',buf.getvalue(),'Gloss_KPI_LAB_LINE.docx','application/vnd.openxmlformats-officedocument.wordprocessingml.document')
 
 if not df_raw.empty:
     # ---------------------------------------------------------
@@ -117,6 +304,8 @@ if not df_raw.empty:
         if batch_col not in df_raw.columns:
             batch_col = "訂單號碼"
 
+        if batch_col not in df_raw.columns:
+            st.error("Missing paint batch and order number columns."); st.stop()
         # 1. Drop true NaNs in critical columns first
         df = df_raw.dropna(subset=[coil_col, date_col, batch_col]).copy()
         
@@ -136,6 +325,10 @@ if not df_raw.empty:
         
         df['LINE_Gloss'] = df[[line_north_col, line_south_col]].mean(axis=1)
         
+        # Preserve dated batch identities for KPI, even if both gloss values are missing.
+        kpi_frame = df.copy()
+        kpi_frame[date_col] = pd.to_datetime(kpi_frame[date_col], errors='coerce')
+        kpi_frame = kpi_frame.dropna(subset=[date_col])
         # 5. Final drop of invalid rows
         df = df.dropna(subset=[lab_gloss_col, 'LINE_Gloss'], how='all')
         df[date_col] = pd.to_datetime(df[date_col], errors='coerce')
@@ -146,10 +339,16 @@ if not df_raw.empty:
         # =========================================================
         st.sidebar.title("🎨 Filters & Settings")
         
-        app_mode = st.sidebar.radio("👁️ Select View Mode:", ["📈 Control Charts (OOC)", "📊 Distribution & Bias Analysis", "🎯 Task 3 - LAB Input Limit Optimization"])
+        app_mode = st.sidebar.radio("👁️ Select View Mode:", ["📈 Control Charts (OOC)", "📊 Distribution & Bias Analysis", "🎯 Task 3 - LAB Input Limit Optimization", "🎯 Task 4 - KPI Achievement Report"])
         st.sidebar.markdown("---")
 
+        if app_mode == "🎯 Task 4 - KPI Achievement Report" and not control_registry.empty:
+            scope = st.radio("KPI scope", ["Overall KPI", "Individual KPI"], horizontal=True)
+            if scope == "Overall KPI":
+                show_registry_kpi(kpi_frame, df_lab_raw, control_registry, batch_col, paint_code_col, date_col, lab_gloss_col)
+                st.stop()
         paint_codes = sorted(df[paint_code_col].dropna().unique())
+        if not paint_codes: st.warning("No valid paint codes."); st.stop()
         selected_paint = st.sidebar.selectbox("Select Topcoat Code", paint_codes)
         
         df_filtered = df[df[paint_code_col] == selected_paint].copy()
@@ -176,11 +375,17 @@ if not df_raw.empty:
             # OPTIONAL PHASE II ENABLE/DISABLE
             # ---------------------------------------------------------
             st.sidebar.markdown("### ⏱️ Control Implementation")
-            enable_phase2 = st.sidebar.checkbox("Enable Phase II (New Control Limits)", value=False)
+            registered = control_registry[control_registry.Color_code.eq(str(selected_paint).strip().upper())]
+            auto_control = not registered.empty
+            if auto_control:
+                registered_row = registered.iloc[0]
+                st.sidebar.success("Registered Gloss control / 已管制")
+            enable_phase2 = True if auto_control else st.sidebar.checkbox("Enable Phase II (New Control Limits)", value=False, key=f"phase2_{selected_paint}")
             
             if enable_phase2:
                 default_date = df_filtered['Batch_Input_Date'].iloc[len(df_filtered)//2].date()
-                selected_date = st.sidebar.date_input("Cutoff Date (Phase II)", value=default_date)
+                selected_date = registered_row.Control_Date.date() if auto_control else st.sidebar.date_input("Cutoff Date (Phase II)", value=default_date, key=f"cutoff_{selected_paint}")
+                if auto_control: st.sidebar.caption(f"Registered cutoff: {selected_date}")
                 cutoff_date = pd.to_datetime(selected_date)
                 
                 df_filtered['Is_Phase_II'] = df_filtered['Batch_Input_Date'] >= cutoff_date
@@ -219,8 +424,8 @@ if not df_raw.empty:
                 
                 if enable_phase2:
                     l_a1, l_a2 = st.columns(2)
-                    lab_after_lcl = l_a1.number_input("LAB LCL (Phase II)", value=float(default_lab_mean - 4), step=1.0)
-                    lab_after_ucl = l_a2.number_input("LAB UCL (Phase II)", value=float(default_lab_mean + 4), step=1.0)
+                    lab_after_lcl = float(registered_row["LAB_LCL"]) if auto_control else l_a1.number_input("LAB LCL (Phase II)", value=float(default_lab_mean - 4), step=1.0)
+                    lab_after_ucl = float(registered_row["LAB_UCL"]) if auto_control else l_a2.number_input("LAB UCL (Phase II)", value=float(default_lab_mean + 4), step=1.0)
                 else:
                     lab_after_lcl = lab_before_lcl
                     lab_after_ucl = lab_before_ucl
@@ -232,16 +437,23 @@ if not df_raw.empty:
                 
                 if enable_phase2:
                     ln_a1, ln_a2 = st.columns(2)
-                    line_after_lcl = ln_a1.number_input("LINE LCL (Phase II)", value=float(default_line_mean - 4), step=1.0)
-                    line_after_ucl = ln_a2.number_input("LINE UCL (Phase II)", value=float(default_line_mean + 4), step=1.0)
+                    line_after_lcl = float(registered_row["LINE_LCL"]) if auto_control else ln_a1.number_input("LINE LCL (Phase II)", value=float(default_line_mean - 4), step=1.0)
+                    line_after_ucl = float(registered_row["LINE_UCL"]) if auto_control else ln_a2.number_input("LINE UCL (Phase II)", value=float(default_line_mean + 4), step=1.0)
                 else:
                     line_after_lcl = line_before_lcl
                     line_after_ucl = line_before_ucl
 
+            if auto_control:
+                st.sidebar.caption("Phase I inputs are exploratory only; not used for post-control KPI or registered OOC charts.")
+                st.sidebar.caption(f"Registered Phase II LAB: {lab_after_lcl:.2f}–{lab_after_ucl:.2f} GU | LINE: {line_after_lcl:.2f}–{line_after_ucl:.2f} GU")
             # =========================================================
             # VIEW 1: CONTROL CHARTS (OOC)
             # =========================================================
             if app_mode == "📈 Control Charts (OOC)":
+                if enable_phase2:
+                    st.caption("Historical batches before Control Date are not evaluated against control limits.")
+                    if control_index == len(df_filtered):
+                        st.info("No post-control data. Historical trend only; no OOC evaluation.")
                 def plot_control_chart(x_labels, lab_y, line_y, ctrl_idx, title, x_label_name, use_seq_labels=True):
                     fig, ax = plt.subplots(figsize=(12, 5))
                     ax.set_facecolor('#f2f2f2')
@@ -259,7 +471,7 @@ if not df_raw.empty:
                     ax.plot(np.arange(total_points), line_y, marker="o", color="#ffc000", linestyle="-", linewidth=1.5, markersize=8, markerfacecolor="white", markeredgewidth=2, label="LINE Output")
 
                     lab_before = lab_y[:ctrl_idx]
-                    if len(lab_before) > 0:
+                    if len(lab_before) > 0 and not enable_phase2:
                         out_lab_before = (lab_before > lab_before_ucl) | (lab_before < lab_before_lcl)
                         if out_lab_before.any():
                             ax.plot(np.arange(ctrl_idx)[out_lab_before], lab_before[out_lab_before], marker="^", color="red", linestyle="None", markersize=10, zorder=5)
@@ -272,7 +484,7 @@ if not df_raw.empty:
                                 ax.plot(np.arange(total_points)[ctrl_idx:][out_lab_after], lab_after[out_lab_after], marker="^", color="red", linestyle="None", markersize=10, zorder=5)
 
                     line_before = line_y[:ctrl_idx]
-                    if len(line_before) > 0:
+                    if len(line_before) > 0 and not enable_phase2:
                         out_line_before = (line_before > line_before_ucl) | (line_before < line_before_lcl)
                         if out_line_before.any():
                             ax.plot(np.arange(ctrl_idx)[out_line_before], line_before[out_line_before], marker="o", color="red", linestyle="None", markersize=10, zorder=5)
@@ -286,7 +498,7 @@ if not df_raw.empty:
 
                     phase1_end = (ctrl_idx - 0.5) if (enable_phase2 and ctrl_idx < total_points) else xlim_max
 
-                    if ctrl_idx > 0:
+                    if ctrl_idx > 0 and not enable_phase2:
                         ax.hlines(lab_before_lcl, xmin=-0.5, xmax=phase1_end, colors='#7030a0', linestyles='solid', lw=2)
                         ax.hlines(lab_before_ucl, xmin=-0.5, xmax=phase1_end, colors='#7030a0', linestyles='solid', lw=2, label="LAB Limits")
                         ax.hlines(line_before_lcl, xmin=-0.5, xmax=phase1_end, colors='deepskyblue', linestyles='dashed', lw=2)
@@ -299,12 +511,6 @@ if not df_raw.empty:
                         ax.hlines(line_after_lcl, xmin=start_x, xmax=xlim_max, colors='deepskyblue', linestyles='dashed', lw=2)
                         ax.hlines(line_after_ucl, xmin=start_x, xmax=xlim_max, colors='deepskyblue', linestyles='dashed', lw=2)
                         
-                        if 0 < ctrl_idx < total_points:
-                            ax.vlines(ctrl_idx - 0.5, ymin=lab_before_lcl, ymax=lab_after_lcl, colors='#7030a0', linestyles='dotted', lw=1.5)
-                            ax.vlines(ctrl_idx - 0.5, ymin=lab_before_ucl, ymax=lab_after_ucl, colors='#7030a0', linestyles='dotted', lw=1.5)
-                            ax.vlines(ctrl_idx - 0.5, ymin=line_before_lcl, ymax=line_after_lcl, colors='deepskyblue', linestyles='dotted', lw=1.5)
-                            ax.vlines(ctrl_idx - 0.5, ymin=line_before_ucl, ymax=line_after_ucl, colors='deepskyblue', linestyles='dotted', lw=1.5)
-
                     trans = transforms.blended_transform_factory(ax.transData, ax.transAxes)
                     if enable_phase2 and 0 < ctrl_idx < total_points:
                         ax.axvline(x=ctrl_idx - 0.5, color="#000000", linestyle=(0, (3, 3)), linewidth=1.5)
@@ -592,38 +798,67 @@ if not df_raw.empty:
                     ax_d.set_ylim(0, y_max_current * 1.3)
                     y_max = y_max_current 
                     
-                    # 3. Draw Mean Lines & Non-overlapping Labels
-                    # Fixed vertical rows in axes coordinates prevent labels from covering each other.
+                    # 3. Draw Mean Lines & Smart Non-overlapping Labels
                     ax_d.axvline(lab_mu, color='tab:blue', linestyle='--', lw=1.5)
+                    ax_d.axvline(line_mu, color='tab:orange', linestyle='--', lw=1.5)
+
                     props_lab = dict(boxstyle='round,pad=0.35', facecolor='tab:blue', alpha=0.92, edgecolor='none')
+                    props_line = dict(boxstyle='round,pad=0.35', facecolor='tab:orange', alpha=0.92, edgecolor='none')
+
+                    # If the two means are too close on the x-axis, separate the labels
+                    # into different rows and shift them slightly left/right.
+                    x_min, x_max = ax_d.get_xlim()
+                    x_span = max(x_max - x_min, 1e-6)
+                    mean_gap = abs(line_mu - lab_mu)
+                    close_threshold = x_span * 0.07
+
+                    if mean_gap < close_threshold:
+                        x_shift = x_span * 0.045
+                        lab_label_x = max(x_min + x_span * 0.03, lab_mu - x_shift)
+                        line_label_x = min(x_max - x_span * 0.03, line_mu + x_shift)
+                        lab_label_y = 0.77
+                        line_label_y = 0.69
+                        lab_arrow = dict(arrowstyle='-', color='tab:blue', lw=1.0, alpha=0.8)
+                        line_arrow = dict(arrowstyle='-', color='tab:orange', lw=1.0, alpha=0.8)
+                    else:
+                        lab_label_x = lab_mu
+                        line_label_x = line_mu
+                        lab_label_y = 0.78
+                        line_label_y = 0.78
+                        lab_arrow = None
+                        line_arrow = None
+
                     ax_d.annotate(
                         f"Lab\nμ: {lab_mu:.1f} | σ: {lab_sigma:.2f}",
-                        xy=(lab_mu, 0.78),
+                        xy=(lab_mu, 0.76),
                         xycoords=('data', 'axes fraction'),
+                        xytext=(lab_label_x, lab_label_y),
+                        textcoords=('data', 'axes fraction'),
                         color='white',
                         ha='center',
                         va='top',
                         bbox=props_lab,
                         fontweight='bold',
                         fontsize=8.5,
+                        arrowprops=lab_arrow,
                         zorder=20
                     )
 
-                    ax_d.axvline(line_mu, color='tab:orange', linestyle='--', lw=1.5)
-                    props_line = dict(boxstyle='round,pad=0.35', facecolor='tab:orange', alpha=0.92, edgecolor='none')
                     ax_d.annotate(
                         f"Line\nμ: {line_mu:.1f} | σ: {line_sigma:.2f}",
-                        xy=(line_mu, 0.78),
+                        xy=(line_mu, 0.76),
                         xycoords=('data', 'axes fraction'),
+                        xytext=(line_label_x, line_label_y),
+                        textcoords=('data', 'axes fraction'),
                         color='white',
                         ha='center',
                         va='top',
                         bbox=props_line,
                         fontweight='bold',
                         fontsize=8.5,
+                        arrowprops=line_arrow,
                         zorder=20
                     )
-
                     # 4. Draw Specification Limits & Non-overlapping Labels
                     props_lab_lsl = dict(boxstyle='round,pad=0.28', facecolor='red', alpha=0.92, edgecolor='none')
                     props_line_lsl = dict(boxstyle='round,pad=0.28', facecolor='forestgreen', alpha=0.92, edgecolor='none')
@@ -1857,6 +2092,30 @@ if not df_raw.empty:
                     )
 
 
+            # TASK 4: KPI ACHIEVEMENT REPORT (independent of existing tasks)
+            elif app_mode == "🎯 Task 4 - KPI Achievement Report":
+                if auto_control:
+                    st.subheader(f"🎯 Individual Gloss KPI — {selected_paint}")
+                    show_registry_kpi(kpi_frame[kpi_frame[paint_code_col] == selected_paint], df_lab_raw, registered, batch_col, paint_code_col, date_col, lab_gloss_col)
+                    st.stop()
+                st.subheader(f"🎯 Gloss KPI Achievement Report — {selected_paint}")
+                st.caption("管制成效評估 | Đánh giá hiệu quả kiểm soát")
+                if not enable_phase2:
+                    st.info("Enable Phase II and enter the actual control implementation date and limits in the sidebar.")
+                elif batch_col != "TOPPAINT_BATCH_NO":
+                    st.warning("Actual paint batch number is unavailable. KPI cannot use order numbers as paint batches.")
+                else:
+                    confirmed = st.checkbox("Confirm actual cutoff & limits", key=f"gloss_kpi_confirm_{selected_paint}")
+                    before_limits={'LAB':(lab_before_lcl,lab_before_ucl),'LINE':(line_before_lcl,line_before_ucl)}
+                    after_limits={'LAB':(lab_after_lcl,lab_after_ucl),'LINE':(line_after_lcl,line_after_ucl)}
+                    if not confirmed:
+                        st.warning("Confirm that the date and limits are actual implemented values, not automatic defaults.")
+                    elif not all(np.isfinite(lim).all() and lim[0]<lim[1] for lim in after_limits.values()):
+                        st.error("Invalid control limits: LCL must be less than UCL.")
+                    else:
+                        manual_registry=pd.DataFrame([{'Color_code':str(selected_paint).strip().upper(),'Control_Date':cutoff_date,'LAB_LCL':lab_after_lcl,'LAB_UCL':lab_after_ucl,'LINE_LCL':line_after_lcl,'LINE_UCL':line_after_ucl}])
+                        show_registry_kpi(kpi_frame[kpi_frame[paint_code_col] == selected_paint],df_lab_raw,manual_registry,batch_col,paint_code_col,date_col,lab_gloss_col,manual_before=before_limits)
+
             # =========================================================
             # DATA TABLE SUMMARY (Always visible)
             # =========================================================
@@ -1867,4 +2126,4 @@ if not df_raw.empty:
                 display_df['LINE Avg'] = display_df['LINE Avg'].round(2)
                 st.dataframe(display_df, use_container_width=True)
 else:
-    st.warning("⚠️ Please upload both Production Data and 塗料檢驗報告 to start the analysis.")
+    st.warning("No data found or file is missing. Please check the directory path.")
