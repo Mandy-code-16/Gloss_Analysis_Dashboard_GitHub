@@ -7,3 +7,4 @@ xlrd
 matplotlib
 scipy
 python-pptx
+python-docx
