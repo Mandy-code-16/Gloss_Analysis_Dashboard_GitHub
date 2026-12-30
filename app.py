@@ -69,7 +69,7 @@ with upload_col2:
 
 with upload_col3:
     control_upload = st.file_uploader("3️⃣ Gloss Control Limit (optional)", type=["xlsx", "xls", "csv"], key="gloss_control_upload")
-    st.download_button("Download control limit template (CSV)", b"Color_code,Control Date,Gloss Lab LCL,Gloss Lab UCL,Gloss Line LCL,Gloss Line UCL\n", "Gloss_Control_Limit_Template.csv", "text/csv")
+    st.download_button("Download control limit template (CSV)", b"Color_code,Control Date,LAB Before control LCL,LAB Before control UCL,Before control Gloss Line LCL,Before control Gloss Line UCL,After control Gloss Lab LCL,After control Gloss Lab UCL,After control Gloss Line LCL,After control Gloss Line UCL\n", "Gloss_Control_Limit_Template.csv", "text/csv")
 
 @st.cache_data(show_spinner=False)
 def read_uploaded_dataset(file_name, file_bytes):
@@ -113,6 +113,8 @@ st.success(
 )
 
 CONTROL_COLUMNS = ["Color_code", "Control_Date", "LAB_LCL", "LAB_UCL", "LINE_LCL", "LINE_UCL"]
+BEFORE_COLUMNS = ["BEFORE_" + name for name in CONTROL_COLUMNS[2:]]
+
 def normalize_gloss_control_headers(frame):
     aliases = {
         "colorcode": "Color_code",
@@ -122,6 +124,14 @@ def normalize_gloss_control_headers(frame):
         "linelcl": "LINE_LCL", "glosslinelcl": "LINE_LCL",
         "lineucl": "LINE_UCL", "glosslineucl": "LINE_UCL",
     }
+    for key in CONTROL_COLUMNS[2:]:
+        side, bound = key.lower().split("_")
+        for phase, dest in (("before", "BEFORE_" + key), ("after", key)):
+            for token in (side, "gloss" + side, side + "gloss"):
+                for prefix in (phase + "control", phase):
+                    aliases[prefix + token + bound] = dest
+                    aliases[token + prefix + bound] = dest
+                    aliases[token + bound + prefix] = dest
     result = frame.copy()
     result.columns = [aliases.get(''.join(c for c in str(col).casefold() if c.isalnum()), str(col).strip()) for col in result.columns]
     return result
@@ -135,12 +145,21 @@ if control_upload is not None:
         missing = set(CONTROL_COLUMNS) - set(registry.columns)
         if missing or registry.columns.duplicated().any():
             raise ValueError(f"Missing or duplicate headers: {sorted(missing)}")
-        registry = registry[CONTROL_COLUMNS].dropna(how="all").copy()
+        supplied = set(BEFORE_COLUMNS).intersection(registry.columns)
+        if supplied and len(supplied) != len(BEFORE_COLUMNS):
+            raise ValueError(f"Missing Phase I columns: {sorted(set(BEFORE_COLUMNS) - supplied)}")
+        registry = registry.reindex(columns=CONTROL_COLUMNS + BEFORE_COLUMNS).dropna(how="all").copy()
+        has_history = registry[BEFORE_COLUMNS].notna().any(axis=1)
         registry["Color_code"] = registry["Color_code"].astype("string").str.strip().str.upper()
         registry["Control_Date"] = pd.to_datetime(registry["Control_Date"], errors="coerce").dt.normalize()
-        for c in CONTROL_COLUMNS[2:]:
+        for c in CONTROL_COLUMNS[2:] + BEFORE_COLUMNS:
             registry[c] = pd.to_numeric(registry[c], errors="coerce")
         invalid = (registry["Color_code"].isna() | registry["Color_code"].isin(["", "NAN", "NONE", "NULL"]) | registry["Control_Date"].isna() | ~np.isfinite(registry[CONTROL_COLUMNS[2:]]).all(axis=1) | (registry.LAB_LCL >= registry.LAB_UCL) | (registry.LINE_LCL >= registry.LINE_UCL) | registry["Color_code"].duplicated(keep=False))
+        invalid |= has_history & (
+            ~np.isfinite(registry[BEFORE_COLUMNS]).all(axis=1)
+            | (registry.BEFORE_LAB_LCL >= registry.BEFORE_LAB_UCL)
+            | (registry.BEFORE_LINE_LCL >= registry.BEFORE_LINE_UCL)
+        )
         if invalid.any():
             st.error("Control registry contains invalid or duplicate rows. Correct the file; automatic KPI is disabled.")
             st.dataframe(registry.loc[invalid], hide_index=True)
@@ -417,10 +436,21 @@ if not df_raw.empty:
 
             st.sidebar.markdown("### 🎛️ Control Limits Setup")
             
+            registered_chart = auto_control and app_mode == "📈 Control Charts (OOC)"
+            has_before = auto_control and pd.notna(registered_row["BEFORE_LAB_LCL"])
+            if registered_chart and not has_before:
+                st.sidebar.warning("No Phase I limits for this code. Historical limits are hidden.")
+
             with st.sidebar.expander("🧪 LAB Limits", expanded=True):
-                l_b1, l_b2 = st.columns(2)
-                lab_before_lcl = l_b1.number_input("LAB LCL (Phase I)", value=float(default_lab_mean - 5), step=1.0)
-                lab_before_ucl = l_b2.number_input("LAB UCL (Phase I)", value=float(default_lab_mean + 5), step=1.0)
+                if registered_chart:
+                    lab_before_lcl = float(registered_row["BEFORE_LAB_LCL"])
+                    lab_before_ucl = float(registered_row["BEFORE_LAB_UCL"])
+                    if has_before:
+                        st.caption(f"Phase I LAB: {lab_before_lcl:.2f}–{lab_before_ucl:.2f} GU")
+                else:
+                    l_b1, l_b2 = st.columns(2)
+                    lab_before_lcl = l_b1.number_input("LAB LCL (Phase I)", value=float(default_lab_mean - 5), step=1.0)
+                    lab_before_ucl = l_b2.number_input("LAB UCL (Phase I)", value=float(default_lab_mean + 5), step=1.0)
                 
                 if enable_phase2:
                     l_a1, l_a2 = st.columns(2)
@@ -431,9 +461,15 @@ if not df_raw.empty:
                     lab_after_ucl = lab_before_ucl
 
             with st.sidebar.expander("🏭 LINE Limits", expanded=True):
-                ln_b1, ln_b2 = st.columns(2)
-                line_before_lcl = ln_b1.number_input("LINE LCL (Phase I)", value=float(default_line_mean - 5), step=1.0)
-                line_before_ucl = ln_b2.number_input("LINE UCL (Phase I)", value=float(default_line_mean + 5), step=1.0)
+                if registered_chart:
+                    line_before_lcl = float(registered_row["BEFORE_LINE_LCL"])
+                    line_before_ucl = float(registered_row["BEFORE_LINE_UCL"])
+                    if has_before:
+                        st.caption(f"Phase I LINE: {line_before_lcl:.2f}–{line_before_ucl:.2f} GU")
+                else:
+                    ln_b1, ln_b2 = st.columns(2)
+                    line_before_lcl = ln_b1.number_input("LINE LCL (Phase I)", value=float(default_line_mean - 5), step=1.0)
+                    line_before_ucl = ln_b2.number_input("LINE UCL (Phase I)", value=float(default_line_mean + 5), step=1.0)
                 
                 if enable_phase2:
                     ln_a1, ln_a2 = st.columns(2)
@@ -444,14 +480,15 @@ if not df_raw.empty:
                     line_after_ucl = line_before_ucl
 
             if auto_control:
-                st.sidebar.caption("Phase I inputs are exploratory only; not used for post-control KPI or registered OOC charts.")
+                if not registered_chart:
+                    st.sidebar.caption("Manual Phase I inputs apply to exploratory analysis only.")
                 st.sidebar.caption(f"Registered Phase II LAB: {lab_after_lcl:.2f}–{lab_after_ucl:.2f} GU | LINE: {line_after_lcl:.2f}–{line_after_ucl:.2f} GU")
             # =========================================================
             # VIEW 1: CONTROL CHARTS (OOC)
             # =========================================================
             if app_mode == "📈 Control Charts (OOC)":
                 if enable_phase2:
-                    st.caption("Historical batches before Control Date are not evaluated against control limits.")
+                    st.caption("Phase I limits are for reference only. OOC evaluation starts on the control date.")
                     if control_index == len(df_filtered):
                         st.info("No post-control data. Historical trend only; no OOC evaluation.")
                 def plot_control_chart(x_labels, lab_y, line_y, ctrl_idx, title, x_label_name, use_seq_labels=True):
@@ -498,7 +535,8 @@ if not df_raw.empty:
 
                     phase1_end = (ctrl_idx - 0.5) if (enable_phase2 and ctrl_idx < total_points) else xlim_max
 
-                    if ctrl_idx > 0 and not enable_phase2:
+                    show_before = ctrl_idx > 0 and (not auto_control or has_before)
+                    if show_before:
                         ax.hlines(lab_before_lcl, xmin=-0.5, xmax=phase1_end, colors='#7030a0', linestyles='solid', lw=2)
                         ax.hlines(lab_before_ucl, xmin=-0.5, xmax=phase1_end, colors='#7030a0', linestyles='solid', lw=2, label="LAB Limits")
                         ax.hlines(line_before_lcl, xmin=-0.5, xmax=phase1_end, colors='deepskyblue', linestyles='dashed', lw=2)
@@ -507,9 +545,9 @@ if not df_raw.empty:
                     if enable_phase2 and ctrl_idx < total_points:
                         start_x = ctrl_idx - 0.5 if ctrl_idx > 0 else -0.5
                         ax.hlines(lab_after_lcl, xmin=start_x, xmax=xlim_max, colors='#7030a0', linestyles='solid', lw=2)
-                        ax.hlines(lab_after_ucl, xmin=start_x, xmax=xlim_max, colors='#7030a0', linestyles='solid', lw=2)
+                        ax.hlines(lab_after_ucl, xmin=start_x, xmax=xlim_max, colors='#7030a0', linestyles='solid', lw=2, label=None if show_before else "LAB Limits")
                         ax.hlines(line_after_lcl, xmin=start_x, xmax=xlim_max, colors='deepskyblue', linestyles='dashed', lw=2)
-                        ax.hlines(line_after_ucl, xmin=start_x, xmax=xlim_max, colors='deepskyblue', linestyles='dashed', lw=2)
+                        ax.hlines(line_after_ucl, xmin=start_x, xmax=xlim_max, colors='deepskyblue', linestyles='dashed', lw=2, label=None if show_before else "LINE Limits")
                         
                     trans = transforms.blended_transform_factory(ax.transData, ax.transAxes)
                     if enable_phase2 and 0 < ctrl_idx < total_points:
